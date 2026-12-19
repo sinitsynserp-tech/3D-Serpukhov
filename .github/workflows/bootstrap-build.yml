@@ -24,7 +24,12 @@ jobs:
           test -f "$ARCHIVE" || { echo "Archive not found"; exit 1; }
           mkdir -p extracted
           unzip -oq "$ARCHIVE" -d extracted
-          PROJECT_DIR="$(dirname "$(find extracted -type f -path '*/app/build.gradle' -print -quit)")"
+          APP_BUILD_FILE="$(find extracted -type f -path '*/app/build.gradle' -print -quit)"
+test -n "$APP_BUILD_FILE" || { echo "app/build.gradle not found in archive"; exit 1; }
+APP_DIR="$(dirname "$APP_BUILD_FILE")"
+PROJECT_DIR="$(dirname "$APP_DIR")"
+test -f "$PROJECT_DIR/settings.gradle" || { echo "settings.gradle not found in $PROJECT_DIR"; exit 1; }
+echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV" -print -quit)")"
           test -n "$PROJECT_DIR"
           test -f "$PROJECT_DIR/settings.gradle"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
