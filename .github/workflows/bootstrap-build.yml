@@ -36,7 +36,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          ARCHIVE="3D-Serpukhov-ready-for-GitHub.zip"
+          ARCHIVE="3D-Serpukhov-ready-for-GitHub-new.zip"
 
           if [ ! -f "$ARCHIVE" ]; then
             echo "ERROR: Archive not found: $ARCHIVE"
