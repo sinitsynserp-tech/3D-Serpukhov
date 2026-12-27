@@ -1,0 +1,150 @@
+name: Build official TDLib for Android
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tdlib-android-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: TDLib JNI arm64-v8a
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout project build lock
+        uses: actions/checkout@v4
+
+      - name: Load pinned build versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE' >> "$GITHUB_ENV"
+          import json
+          from pathlib import Path
+          lock = json.loads(Path('TDLIB_BUILD_LOCK.json').read_text())
+          print(f"TDLIB_REPOSITORY={lock['tdlib']['repository']}")
+          print(f"TDLIB_COMMIT={lock['tdlib']['commit']}")
+          print(f"TDLIB_VERSION={lock['tdlib']['version']}")
+          print(f"TDLIB_INTERFACE={lock['tdlib']['interface']}")
+          print(f"ANDROID_NDK_VERSION={lock['android']['ndk']}")
+          print(f"ANDROID_API_LEVEL={lock['android']['minimumApi']}")
+          print(f"ANDROID_SDK_PLATFORM={lock['android']['sdkPlatform']}")
+          print(f"ANDROID_CMAKE_VERSION={lock['android']['cmake']}")
+          print(f"ANDROID_ABIS={' '.join(lock['android']['abis'])}")
+          print(f"ANDROID_STL={lock['android']['stl']}")
+          print(f"OPENSSL_VERSION={lock['openssl']['tag']}")
+          PYCODE
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git gperf make ninja-build perl php-cli unzip zip wget
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Fetch pinned official TDLib source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none --no-checkout "$TDLIB_REPOSITORY" tdlib-source
+          git -C tdlib-source checkout --detach "$TDLIB_COMMIT"
+          ACTUAL_COMMIT="$(git -C tdlib-source rev-parse HEAD)"
+          case "$ACTUAL_COMMIT" in
+            "$TDLIB_COMMIT"*) ;;
+            *) echo "Unexpected TDLib commit: $ACTUAL_COMMIT" >&2; exit 1 ;;
+          esac
+          echo "TDLIB_FULL_COMMIT=$ACTUAL_COMMIT" >> "$GITHUB_ENV"
+          git -C tdlib-source status --short
+
+      - name: Fetch Android SDK and pinned NDK
+        working-directory: tdlib-source/example/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./fetch-sdk.sh SDK "$ANDROID_NDK_VERSION"
+          test -d "SDK/ndk/$ANDROID_NDK_VERSION"
+          test -d SDK/platforms/android-34
+          test -d "SDK/cmake/$ANDROID_CMAKE_VERSION"
+
+      - name: Build OpenSSL LTS for Android
+        working-directory: tdlib-source/example/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./build-openssl.sh SDK "$ANDROID_NDK_VERSION" third-party/openssl "$OPENSSL_VERSION"
+          test -f third-party/openssl/arm64-v8a/lib/libcrypto.a
+          test -f third-party/openssl/arm64-v8a/lib/libssl.a
+
+      - name: Build TDLib Java/JNI for arm64-v8a
+        working-directory: tdlib-source/example/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./build-tdlib.sh SDK "$ANDROID_NDK_VERSION" third-party/openssl "$ANDROID_STL" "$TDLIB_INTERFACE" "$ANDROID_API_LEVEL" "$ANDROID_ABIS"
+          test -s tdlib/libs/arm64-v8a/libtdjni.so
+          test -s tdlib/java/org/drinkless/tdlib/Client.java
+          test -s tdlib/java/org/drinkless/tdlib/TdApi.java
+
+      - name: Verify native library and Java API
+        working-directory: tdlib-source/example/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLVM_READelf="SDK/ndk/$ANDROID_NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$LLVM_READelf" -h tdlib/libs/arm64-v8a/libtdjni.so | grep -q 'AArch64'
+          "$LLVM_READelf" -lW tdlib/libs/arm64-v8a/libtdjni.so > /tmp/tdlib-program-headers.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          text = Path('/tmp/tdlib-program-headers.txt').read_text()
+          loads = []
+          for line in text.splitlines():
+              fields = line.split()
+              if fields and fields[0] == 'LOAD':
+                  loads.append(int(fields[-1], 16))
+          if not loads:
+              raise SystemExit('Could not inspect PT_LOAD alignment')
+          if min(loads) < 0x4000:
+              raise SystemExit(f'ELF contains PT_LOAD alignment below 16 KiB: {[hex(x) for x in loads]}')
+          print('ELF PT_LOAD alignment:', ', '.join(hex(x) for x in loads))
+          PY
+          mkdir -p tdlib/provenance
+          cat > tdlib/provenance/BUILD-INFO.json <<EOF
+          {
+            "tdlib_version": "$TDLIB_VERSION",
+            "tdlib_commit": "$TDLIB_FULL_COMMIT",
+            "tdlib_commit_pin": "$TDLIB_COMMIT",
+            "interface": "Java/JNI",
+            "abi": "arm64-v8a",
+            "android_min_api": $ANDROID_API_LEVEL,
+            "android_ndk": "$ANDROID_NDK_VERSION",
+            "android_sdk_platform": "android-34",
+            "cmake": "$ANDROID_CMAKE_VERSION",
+            "openssl": "$OPENSSL_VERSION",
+            "stl": "$ANDROID_STL"
+          }
+          EOF
+          sha256sum tdlib/libs/arm64-v8a/libtdjni.so tdlib/java/org/drinkless/tdlib/Client.java tdlib/java/org/drinkless/tdlib/TdApi.java > tdlib/provenance/SHA256SUMS
+          sha256sum tdlib/tdlib.zip >> tdlib/provenance/SHA256SUMS
+
+      - name: Upload TDLib build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tdlib-1.8.73-arm64-v8a-jni
+          path: |
+            tdlib-source/example/android/tdlib/tdlib.zip
+            tdlib-source/example/android/tdlib/provenance/BUILD-INFO.json
+            tdlib-source/example/android/tdlib/provenance/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
